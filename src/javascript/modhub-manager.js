@@ -330,13 +330,17 @@ window.modHubReadInstalledModPackage = async function(modName) {
         if (!name.trim()) throw new Error('模组技术名为空');
         const utils = window.modHubGetGui()?.gModUtils;
         const loader = utils?.getModLoader?.()?.getIndexDBLoader?.();
+        const storage = window.modHubStorage?.resolve?.(loader);
         const keyval = utils?.getIdbKeyValRef?.();
         const controller = window.modHubGetController();
-        if (!loader?.customStore || typeof loader.constructor?.calcModNameKey !== 'function' ||
-            typeof keyval?.get !== 'function' || typeof controller?.checkModZipFileIndexDB !== 'function') {
+        if (!loader?.customStore || typeof controller?.checkModZipFileIndexDB !== 'function'
+            || (!storage && (typeof loader.constructor?.calcModNameKey !== 'function' || typeof keyval?.get !== 'function'))) {
             throw new Error('当前 ModLoader 未提供已安装模组包读取接口');
         }
-        const data = await keyval.get(loader.constructor.calcModNameKey(name), loader.customStore);
+        // 旧结构沿用原生 keyval 读取，分块结构必须经兼容层重拼包体。
+        const data = storage?.chunked ? await window.modHubStorage.readPackage(name, storage)
+            : typeof keyval?.get === 'function' ? await keyval.get(loader.constructor.calcModNameKey(name), loader.customStore)
+                : await window.modHubStorage.readPackage(name, storage);
         if (!data) return { ...result, missing: true };
         const bootJson = await controller.checkModZipFileIndexDB(data);
         if (!bootJson || typeof bootJson !== 'object' || Array.isArray(bootJson)) {
@@ -360,11 +364,13 @@ async function modHubReadManagedEmbeddedStorage(name) {
     if (!window.modHubGetManagedEmbeddedModBoot?.(name)) return null;
     const utils = window.modHubGetGui()?.gModUtils;
     const loader = utils?.getModLoader?.()?.getIndexDBLoader?.();
+    const storage = window.modHubStorage?.resolve?.(loader);
+    if (typeof loader?.customStore !== 'function' || !storage) throw new Error('无法读取同名旁加载包，请重新载入后重试。');
     const keyval = utils?.getIdbKeyValRef?.();
-    if (typeof loader?.customStore !== 'function' || typeof loader.constructor?.calcModNameKey !== 'function'
-        || typeof keyval?.get !== 'function') throw new Error('无法读取同名旁加载包，请重新载入后重试。');
-    const key = loader.constructor.calcModNameKey(name);
-    return { loader, keyval, key, data: await keyval.get(key, loader.customStore) };
+    const hasValue = !storage.chunked && typeof keyval?.get === 'function'
+        ? !!await keyval.get(storage.headKey(name), loader.customStore)
+        : await window.modHubStorage.hasPackage(name, storage);
+    return { name, loader, storage, hasValue };
 }
 
 // 禁用或刚安装尚未加载的模组，从真实包体读取档案。
@@ -379,8 +385,9 @@ window.modHubLoadDisabledModInfo = async function(modNames, refresh = false) {
     const loader = utils?.getModLoader?.()?.getIndexDBLoader?.();
     const keyval = utils?.getIdbKeyValRef?.();
     const controller = window.modHubGetController();
-    if (!loader?.customStore || typeof loader.constructor?.calcModNameKey !== 'function' ||
-        typeof keyval?.get !== 'function' || typeof controller?.checkModZipFileIndexDB !== 'function') return 0;
+    if (!loader?.customStore || typeof controller?.checkModZipFileIndexDB !== 'function'
+        || (!window.modHubStorage?.resolve?.(loader)
+            && (typeof loader.constructor?.calcModNameKey !== 'function' || typeof keyval?.get !== 'function'))) return 0;
 
     let loaded = 0;
     for (const name of names) {
@@ -464,10 +471,9 @@ window.modHubSaveIndexDBModList = async function(enabledList, disabledList, opti
 
     targetEnabled = window.modHubKeepRecoveryOrder(targetEnabled);
     const utils = window.modHubGetGui()?.gModUtils || window.modUtils;
-    const loader = utils?.getModLoader?.()?.getIndexDBLoader?.(), schema = loader?.constructor;
-    if (typeof loader?.customStore !== 'function' ||
-        ![schema?.dbName, schema?.storeName, schema?.modDataIndexDBZipList, schema?.modDataIndexDBZipListHidden]
-            .every(value => typeof value === 'string' && value) || schema.modDataIndexDBZipList === schema.modDataIndexDBZipListHidden) {
+    const loader = utils?.getModLoader?.()?.getIndexDBLoader?.();
+    const storage = window.modHubStorage?.resolve?.(loader);
+    if (typeof loader?.customStore !== 'function' || !storage) {
         throw new Error('当前 ModLoader 不支持两份模组列表的真实存储事务，已停止保存');
     }
     const sameOrder = (a, b) => a.length === b.length && a.every((name, index) => name === b[index]);
@@ -480,12 +486,12 @@ window.modHubSaveIndexDBModList = async function(enabledList, disabledList, opti
         const tx = store.transaction;
         let error, count = 0;
         const abort = cause => { error = cause; try { tx?.abort(); } catch (_) {} reject(cause); };
-        if (!tx || store.name !== schema.storeName || tx.db?.name !== schema.dbName) return abort(new Error('模组存储位置已变化，未写入数据'));
+        if (!tx || store.name !== storage.storeName || tx.db?.name !== storage.dbName) return abort(new Error('模组存储位置已变化，未写入数据'));
         tx.oncomplete = resolve;
         tx.onabort = tx.onerror = event => reject(error || tx.error || event?.target?.error || new Error('模组列表保存事务失败'));
         const rows = {};
         try {
-            for (const [key, field] of [[schema.modDataIndexDBZipList, 'enabled'], [schema.modDataIndexDBZipListHidden, 'disabled']]) {
+            for (const [key, field] of [[storage.enabledKey, 'enabled'], [storage.disabledKey, 'disabled']]) {
                 const request = store.get(key);
                 request.onsuccess = () => {
                     try {
@@ -494,8 +500,8 @@ window.modHubSaveIndexDBModList = async function(enabledList, disabledList, opti
                         if (!sameOrder(rows.enabled, current.enabled) || !sameOrder(rows.disabled, current.disabled)) {
                             throw new Error('启禁配置已被其他操作更改，已停止覆盖');
                         }
-                        store.put(JSON.stringify(targetEnabled), schema.modDataIndexDBZipList);
-                        store.put(JSON.stringify(targetDisabled), schema.modDataIndexDBZipListHidden);
+                        store.put(JSON.stringify(targetEnabled), storage.enabledKey);
+                        store.put(JSON.stringify(targetDisabled), storage.disabledKey);
                     } catch (cause) { abort(cause); }
                 };
             }
@@ -549,15 +555,9 @@ window.modHubRepairOrphanModZips = async function(options = {}) {
     const keyval = gui?.gModUtils?.getIdbKeyValRef ? gui.gModUtils.getIdbKeyValRef() : null;
     const loader = gui?.gModUtils?.getModLoader ? gui.gModUtils.getModLoader()?.getIndexDBLoader?.() : null;
     const store = loader?.customStore;
-    const calcModNameKey = loader?.constructor?.calcModNameKey;
-    if (!keyval || typeof keyval.keys !== 'function' || typeof keyval.get !== 'function' ||
-        !store || typeof calcModNameKey !== 'function') {
+    const storage = window.modHubStorage?.resolve?.(loader);
+    if (!keyval || typeof keyval.keys !== 'function' || !store || !storage) {
         result.reason = '当前 ModLoader 版本不支持包体枚举，跳过自愈';
-        return result;
-    }
-    const prefix = String(loader.constructor.calcModNameKey('') || '');
-    if (!prefix) {
-        result.reason = '无法解析存储键前缀，跳过自愈';
         return result;
     }
 
@@ -577,12 +577,18 @@ window.modHubRepairOrphanModZips = async function(options = {}) {
     result.ok = true;
 
     const known = new Set([...lists.enabled, ...lists.disabled].map(name => name.trim().toLowerCase()));
+    let provided = new Set();
+    try { provided = storage.providedNames(await window.modHubStorage.readLists(storage)); }
+    catch (error) { result.reason = error?.message || '读取内置模组清单失败'; return result; }
     const orphans = [];
     for (const key of keys) {
-        if (typeof key !== 'string' || !key.startsWith(prefix)) continue;
+        const kind = storage.rowKind(key);
+        if (!kind || kind.kind !== 'head') continue;
         result.scanned++;
-        const name = key.slice(prefix.length).trim();
+        const name = kind.name.trim();
         if (!name || known.has(name.toLowerCase())) continue;
+        // 整合包提供的环境包体由启动同步维护，不当作未登记旁加载自愈。
+        if (provided.has(kind.name)) { result.skipped.push(kind.name); continue; }
         // 尊重玩家移除恢复工具的选择，未登记的自身包体不自动启用。
         if (name.toLowerCase() === 'modhub') { result.skipped.push(name); continue; }
         orphans.push(name);
@@ -594,7 +600,10 @@ window.modHubRepairOrphanModZips = async function(options = {}) {
     const confirmed = [];
     for (const name of orphans) {
         try {
-            const data = await keyval.get(prefix + name, store);
+            // 旧结构保留 keyval 兼容读取，分块结构经兼容层重拼包体。
+            let data = !storage.chunked && typeof keyval.get === 'function'
+                ? await keyval.get(storage.headKey(name), store) : undefined;
+            if (!data) data = await window.modHubStorage.readPackage(name, storage);
             if (!data) {
                 result.skipped.push(name);
                 continue;
@@ -1944,7 +1953,7 @@ window.modHubLoadModManageState = function(refresh = false, options = {}) {
         await Promise.all(sideMods.map(async item => {
             try {
                 const storage = await modHubReadManagedEmbeddedStorage(item.name);
-                if (storage && storage.data === undefined) item.embedded = true;
+                if (storage && storage.hasValue === false) item.embedded = true;
             } catch (error) {
                 console.warn(`[ModHub] 无法核验模组【${item.name}】的安装来源`, error);
             }
@@ -2805,10 +2814,9 @@ function modHubRememberSavedReloadLists(enabled, disabled) {
 
 function modHubReadReloadLists() {
     const utils = window.modHubGetGui()?.gModUtils || window.modUtils;
-    const loader = utils?.getModLoader?.()?.getIndexDBLoader?.(), schema = loader?.constructor;
-    if (typeof loader?.customStore !== 'function' ||
-        ![schema?.dbName, schema?.storeName, schema?.modDataIndexDBZipList, schema?.modDataIndexDBZipListHidden]
-            .every(value => typeof value === 'string' && value) || schema.modDataIndexDBZipList === schema.modDataIndexDBZipListHidden) {
+    const loader = utils?.getModLoader?.()?.getIndexDBLoader?.();
+    const storage = window.modHubStorage?.resolve?.(loader);
+    if (typeof loader?.customStore !== 'function' || !storage) {
         return Promise.reject(new Error('无法核对当前已保存配置，变更清单暂不可用。'));
     }
     return loader.customStore('readonly', store => new Promise((resolve, reject) => {
@@ -2816,7 +2824,7 @@ function modHubReadReloadLists() {
         let error;
         const rows = {};
         const abort = cause => { error = cause; try { tx?.abort(); } catch (_) {} reject(cause); };
-        if (!tx || store.name !== schema.storeName || tx.db?.name !== schema.dbName) return abort(new Error('模组存储位置已变化，无法核对变更清单。'));
+        if (!tx || store.name !== storage.storeName || tx.db?.name !== storage.dbName) return abort(new Error('模组存储位置已变化，无法核对变更清单。'));
         tx.onabort = tx.onerror = event => reject(error || tx.error || event?.target?.error || new Error('模组配置读取事务失败。'));
         tx.oncomplete = () => {
             const names = [...(rows.enabled || []), ...(rows.disabled || [])];
@@ -2825,7 +2833,7 @@ function modHubReadReloadLists() {
             } else resolve(rows);
         };
         try {
-            for (const [key, field] of [[schema.modDataIndexDBZipList, 'enabled'], [schema.modDataIndexDBZipListHidden, 'disabled']]) {
+            for (const [key, field] of [[storage.enabledKey, 'enabled'], [storage.disabledKey, 'disabled']]) {
                 const request = store.get(key);
                 request.onsuccess = () => {
                     try {
@@ -3356,39 +3364,19 @@ window.modHubApplyAiPackage = async function(plan, { onPrepared } = {}) {
             .some(key => typeof restore[key] !== 'function')) fail('时间点还原尚未就绪，无法保护修复前包体。');
         if (['modhub', 'tweereplacer'].includes(name.toLowerCase())) fail(`不能通过 ${repairLabel} 改写 ModHub 或必要恢复前置，请使用作者提供的安装包。`);
         const utils = window.modHubGetGui()?.gModUtils;
-        const loader = utils?.getModLoader?.()?.getIndexDBLoader?.(), schema = loader?.constructor;
-        if (typeof loader?.customStore !== 'function' || typeof schema?.calcModNameKey !== 'function' ||
-            ![schema.dbName, schema.storeName, schema.modDataIndexDBZipList, schema.modDataIndexDBZipListHidden].every(value => typeof value === 'string' && value)) fail('当前 ModLoader 不支持包体替换的真实存储事务。');
-        const packageKey = schema.calcModNameKey(name), enabledKey = schema.modDataIndexDBZipList, disabledKey = schema.modDataIndexDBZipListHidden;
-        if (new Set([packageKey, enabledKey, disabledKey]).size !== 3) fail('模组存储键冲突，已停止写入。');
+        const loader = utils?.getModLoader?.()?.getIndexDBLoader?.();
+        if (typeof loader?.customStore !== 'function' || !window.modHubStorage?.resolve?.(loader)) fail('当前 ModLoader 不支持包体替换的真实存储事务。');
         const controller = window.modHubGetController();
         if (typeof controller?.checkModZipFileIndexDB !== 'function') fail('当前 ModLoader 无法校验修复后的安装包。');
-        const parseList = raw => raw === undefined || raw === null ? [] : names(typeof raw === 'string' ? JSON.parse(raw) : raw, '仓库启禁列表');
-        const transaction = (expected, replacement) => loader.customStore(expected ? 'readwrite' : 'readonly', store => new Promise((resolve, reject) => {
-            const tx = store.transaction;
-            let error, result, count = 0;
-            const abort = cause => { error = cause; try { tx?.abort(); } catch (_) {} reject(cause); };
-            if (!tx || store.name !== schema.storeName || tx.db?.name !== schema.dbName) return abort(new Error('模组存储位置已变化，未写入数据。'));
-            tx.oncomplete = () => resolve(result);
-            tx.onabort = tx.onerror = () => reject(error || tx.error || new Error('包体替换事务失败。'));
-            const row = {};
-            for (const [key, field] of [[packageKey, 'data'], [enabledKey, 'enabledRaw'], [disabledKey, 'disabledRaw']]) {
-                const request = store.get(key);
-                request.onsuccess = () => {
-                    try {
-                        row[field] = request.result;
-                        if (++count !== 3) return;
-                        if (expected && (!equalBytes(row.data, expected.data) || !same(row.enabledRaw, expected.enabledRaw) || !same(row.disabledRaw, expected.disabledRaw))) fail('包体或启禁配置已被其他操作更改，已停止覆盖。');
-                        if (expected) store.put(replacement, packageKey);
-                        result = row;
-                    } catch (cause) { abort(cause); }
-                };
-            }
-        }));
         const saved = await window.modHubRunManagerAction(async () => {
-            const original = await transaction();
-            if (!same(parseList(original.enabledRaw), enabled) || !same(parseList(original.disabledRaw), disabled)) fail('启禁配置已变化，请重新读取修复材料。');
-            if (!equalBytes(original.data, baseline)) fail('修复目标包体已变化，请重新读取源码后分析。');
+            const original = await window.modHubReadInstalledModPackage(name);
+            if (original.error) throw original.error;
+            if (original.missing || !original.data) fail('修复目标包体已变化，请重新读取源码后分析。');
+            const originalBytes = bytes(original.data);
+            if (!equalBytes(originalBytes, baseline)) fail('修复目标包体已变化，请重新读取源码后分析。');
+            const lists = await window.modHubReadIndexDBModLists();
+            if (!lists.ok) fail('无法读取当前启禁配置，已停止覆盖。');
+            if (!same(lists.enabled, enabled) || !same(lists.disabled, disabled)) fail('启禁配置已变化，请重新读取修复材料。');
             const profiles = [];
             for (const item of [...enabled, ...disabled]) {
                 const profile = await window.modHubReadInstalledModBoot(item);
@@ -3397,37 +3385,64 @@ window.modHubApplyAiPackage = async function(plan, { onPrepared } = {}) {
             }
             const protectedNames = restore.getRecoveryInfo([...enabled, ...disabled], profiles).protectedNames || [];
             if (protectedNames.some(value => value.toLowerCase() === name.toLowerCase())) fail(`修复目标属于恢复工具的必要前置，不能通过 ${repairLabel} 改写，请使用作者提供的安装包。`);
-            const originalBoot = await controller.checkModZipFileIndexDB(original.data), newBoot = await controller.checkModZipFileIndexDB(nextBytes);
+            const originalBoot = await controller.checkModZipFileIndexDB(originalBytes), newBoot = await controller.checkModZipFileIndexDB(nextBytes);
             if (!originalBoot || originalBoot.name !== name || !newBoot || newBoot.name !== name) fail('修复包体更改了模组清单或技术名，已停止写入。');
             if (!same(originalBoot, newBoot)) {
                 if (source === 'remoteRepair') fail('远程修复不能修改 boot.json 包体声明。');
                 if (!window.modHubAiPackage?.validatePatchBoot) fail('无法核验补丁查找串修改，已停止写入。');
                 window.modHubAiPackage.validatePatchBoot(originalBoot, newBoot);
             }
-            let replacement;
-            if (typeof original.data === 'string') {
-                const chunks = [];
-                for (let offset = 0; offset < nextBytes.length; offset += 32768) chunks.push(String.fromCharCode(...nextBytes.subarray(offset, offset + 32768)));
-                replacement = window.btoa(chunks.join(''));
-            } else if (Object.prototype.toString.call(original.data) === '[object ArrayBuffer]') replacement = nextBytes.buffer;
-            else replacement = new original.data.constructor(nextBytes.buffer);
-            await transaction(original, replacement);
-            committed = true;
-            window.modHubMarket?.invalidateLocalPackageProfiles?.();
-            try {
-                const after = await transaction();
-                if (!equalBytes(after.data, replacement) || !same(after.enabledRaw, original.enabledRaw) || !same(after.disabledRaw, original.disabledRaw)) fail('修复保存后的实际包体或启禁配置与预览不一致。');
-            } catch (error) {
+            // 旧结构沿用调用方原有的存储编码，分块结构统一写入 Uint8Array。
+            let replacement = nextBytes;
+            if (!window.modHubStorage?.resolve?.(loader)?.chunked) {
+                if (typeof original.data === 'string') {
+                    const chunks = [];
+                    for (let offset = 0; offset < nextBytes.length; offset += 32768) {
+                        chunks.push(String.fromCharCode(...nextBytes.subarray(offset, offset + 32768)));
+                    }
+                    replacement = window.btoa(chunks.join(''));
+                } else if (Object.prototype.toString.call(original.data) === '[object ArrayBuffer]') replacement = nextBytes.buffer;
+                else replacement = new original.data.constructor(nextBytes.buffer);
+            }
+            const write = (data, expectedData, onWritten) => restore.commitPackageChanges({
+                context: restoreContext,
+                packages: [{ name, data, expectedData }],
+                profiles,
+                expectedEnabled: enabled,
+                expectedDisabled: disabled,
+                enabled,
+                disabled,
+                onWritten,
+            });
+            const revert = async message => {
                 try {
-                    await transaction({ ...original, data: replacement }, original.data);
-                    const reverted = await transaction();
-                    if (!equalBytes(reverted.data, original.data) || !same(reverted.enabledRaw, original.enabledRaw) || !same(reverted.disabledRaw, original.disabledRaw)) fail('撤销后回读不一致。');
+                    await write(original.data, replacement);
+                    const reverted = await window.modHubReadInstalledModPackage(name);
+                    if (reverted.error) throw reverted.error;
+                    if (reverted.missing || !reverted.data || !equalBytes(reverted.data, originalBytes)) fail('撤销后回读不一致。');
                     committed = false;
-                    throw new Error(`${error.message} 本次包体替换已撤销。`);
+                    throw new Error(`${message} 本次包体替换已撤销。`);
                 } catch (rollbackError) {
                     if (!committed) throw rollbackError;
-                    throw new Error(`${error.message} 无法安全撤销：${rollbackError.message} 请使用修复前还原点核对并恢复。`);
+                    throw new Error(`${message} 无法安全撤销：${rollbackError.message} 请使用修复前还原点核对并恢复。`);
                 }
+            };
+            try {
+                await write(replacement, originalBytes, () => window.modHubMarket?.invalidateLocalPackageProfiles?.());
+                committed = true;
+            } catch (error) {
+                if (error.committed !== true) throw error;
+                committed = true;
+                // 写后通知（如缓存失效）失败不代表包体回读冲突，保留本次已提交的修复包体。
+                if (error.code === 'PACKAGE_COMMIT_CALLBACK_FAILED') throw error;
+                await revert(error.message);
+            }
+            try {
+                const after = await window.modHubReadInstalledModPackage(name);
+                if (after.error) throw after.error;
+                if (after.missing || !after.data || !equalBytes(after.data, nextBytes)) fail('修复保存后的实际包体与预览不一致。');
+            } catch (error) {
+                await revert(error.message);
             }
             return true;
         }, `正在保护并保存 ${repairLabel} 修复包体...`, {
@@ -3749,15 +3764,32 @@ window.modHubToggleSideMod = async function(modName, enable, options = {}) {
 };
 
 async function modHubPlanSideRemoval(names) {
-    const targets = [], skipped = [], overrides = new Set();
+    let targets = [], skipped = [], overrides = new Set();
+    const bundled = new Set();
     try {
         for (const name of names) {
             const stored = await modHubReadManagedEmbeddedStorage(name);
-            if (stored && stored.data === undefined) skipped.push(name);
+            if (stored && stored.hasValue === false) skipped.push(name);
             else {
                 targets.push(name);
                 if (stored) overrides.add(name);
             }
+        }
+        // 整合包以只读清单标记内置模组：未被覆盖锁定时不可删除；
+        // 已锁定表示玩家导入过同名覆盖包，只移除覆盖并恢复内置版本。
+        const gui = window.modHubGetGui();
+        const loader = gui?.gModUtils?.getModLoader?.()?.getIndexDBLoader?.();
+        const storage = window.modHubStorage?.resolve?.(loader);
+        if (storage?.chunked && targets.length) {
+            const lists = await window.modHubStorage.readLists(storage);
+            const readonly = new Set(lists.readonly), pinned = new Set(lists.pinned);
+            targets = targets.filter(name => {
+                if (!readonly.has(name)) return true;
+                if (!pinned.has(name)) { skipped.push(name); return false; }
+                bundled.add(name);
+                overrides.add(name);
+                return true;
+            });
         }
     } catch (error) {
         await window.modHubAlert(error.message || String(error));
@@ -3767,50 +3799,58 @@ async function modHubPlanSideRemoval(names) {
         await window.modHubAlert('这些模组随整合包提供，无法删除。可以在模组管理中启用或禁用。');
         return null;
     }
-    return { targets, skipped, overrides };
+    return { targets, skipped, overrides, bundled };
 }
 
-async function modHubDeleteSidePackages({ targets, overrides }) {
+async function modHubDeleteSidePackages({ targets, overrides, bundled = new Set() }) {
     const state = window._modHubModState;
     if (!state) throw new Error('模组列表尚未读取完成');
     const ordinary = targets.filter(name => !overrides.has(name));
+    const dropNames = targets.filter(name => !overrides.has(name) || bundled.has(name));
     const controller = window.modHubGetController();
     if (ordinary.length && typeof controller?.removeModIndexDB !== 'function') throw new Error('当前加载器未提供模组包删除接口，已停止删除');
     const managed = new Map();
     for (const name of overrides) {
+        if (bundled.has(name)) continue;
         const stored = await modHubReadManagedEmbeddedStorage(name);
-        if (!stored || stored.data === undefined) throw new Error('同名旁加载包已不存在，请刷新列表后重试。');
-        if (typeof stored.keyval.del !== 'function') throw new Error('当前加载器未提供模组包删除接口，已停止删除');
+        if (!stored || stored.hasValue === false) throw new Error('同名旁加载包已不存在，请刷新列表后重试。');
         managed.set(name, stored);
     }
-    if (ordinary.length) {
-        const names = new Set(ordinary);
+    if (dropNames.length) {
+        const names = new Set(dropNames);
         window.modHubEnsureModStateSync(state);
         state.sideMods = state.sideMods.filter(item => !names.has(item.name));
         state.sideEnabled = state.sideEnabled.filter(name => !names.has(name));
         state.sideDisabled = state.sideDisabled.filter(name => !names.has(name));
-        if (!await window.modHubSaveModManageState(false, { dropNames: ordinary })) throw new Error('删除模组配置失败');
+        if (!await window.modHubSaveModManageState(false, { dropNames: [...names] })) throw new Error('删除模组配置失败');
     }
     const utils = window.modHubGetGui()?.gModUtils;
     const loader = utils?.getModLoader?.()?.getIndexDBLoader?.();
+    const storage = window.modHubStorage?.resolve?.(loader);
     const keyval = utils?.getIdbKeyValRef?.();
+    if (!storage) throw new Error('当前 ModLoader 存储结构未知，已停止删除');
     for (const name of targets) {
         await window.modHubLoadBeautyState(true, [name]);
         window._modHubDisabledModInfo.delete(name.trim().toLowerCase());
         const stored = managed.get(name);
         if (stored) {
             // 原生删除还会清掉隐藏登记，此处只移除旁加载覆盖包。
-            await stored.keyval.del(stored.key, stored.loader.customStore);
-            if (await stored.keyval.get(stored.key, stored.loader.customStore) !== undefined) {
-                throw new Error('模组包删除后仍存在，未能确认卸载成功');
+            if (!stored.storage.chunked && typeof keyval?.del === 'function') {
+                await keyval.del(stored.storage.headKey(name), stored.loader.customStore);
+            } else {
+                await window.modHubStorage.removePackage(name, stored.storage);
             }
+        } else if (bundled.has(name)) {
+            const schema = loader?.constructor;
+            if (typeof schema?.resetBundledModToDefault !== 'function') throw new Error('当前加载器未提供内置模组覆盖移除接口，已停止删除');
+            await schema.resetBundledModToDefault(name, loader.customStore);
         } else {
             if (await controller.removeModIndexDB(name) === false) throw new Error('模组包删除失败');
-            if (loader?.customStore && typeof loader.constructor?.calcModNameKey === 'function' && typeof keyval?.get === 'function' &&
-                await keyval.get(loader.constructor.calcModNameKey(name), loader.customStore)) {
-                throw new Error('模组包删除后仍存在，未能确认卸载成功');
-            }
         }
+        const stale = !storage.chunked && typeof keyval?.get === 'function'
+            ? await keyval.get(storage.headKey(name), loader.customStore) : undefined;
+        const remains = await window.modHubStorage.hasPackage(name, storage) || !!stale;
+        if (remains) throw new Error('模组包删除后仍存在，未能确认卸载成功');
     }
     if (overrides.size) {
         window.modHubMarket?.invalidateLocalPackageProfiles?.();

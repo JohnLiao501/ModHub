@@ -36,7 +36,23 @@
     const busy = message => Object.assign(new Error(message), { code: 'MODHUB_BUSY' });
 
     const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
-    const sameState = (a, b) => same({ ...a, beauty: { ...a.beauty, exists: undefined } }, { ...b, beauty: { ...b.beauty, exists: undefined } });
+    const stateLists = lists => ({
+        readonly: Array.isArray(lists?.readonly) ? [...lists.readonly] : [],
+        pinned: Array.isArray(lists?.pinned) ? [...lists.pinned] : [],
+        bundledHash: lists?.bundledHash && typeof lists.bundledHash === 'object' ? { ...lists.bundledHash } : {},
+    });
+    // 固定字段顺序，避免旧还原点恢复后因对象键顺序不同被误判为状态不一致。
+    const stateShape = state => {
+        const schema = state.schema || {}, beauty = state.beauty || {}, settings = {};
+        for (const key of MODHUB_SETTINGS) settings[key] = state.settings?.[key];
+        return {
+            schema: { dbName: schema.dbName, storeName: schema.storeName, enabledKey: schema.enabledKey, disabledKey: schema.disabledKey, prefix: schema.prefix },
+            enabled: state.enabled, disabled: state.disabled, packages: state.packages, lists: stateLists(state.lists),
+            beauty: { dbName: beauty.dbName, storeName: beauty.storeName, key: beauty.key, exists: undefined, hasValue: beauty.hasValue, value: beauty.value },
+            settings,
+        };
+    };
+    const sameState = (a, b) => same(stateShape(a), stateShape(b));
     const fail = message => { throw new Error(message); };
     const validNames = value => Array.isArray(value) && value.every(name => typeof name === 'string' && name.length > 0) && new Set(value).size === value.length;
     const parseNames = raw => {
@@ -52,15 +68,21 @@
         const loader = modLoader?.getIndexDBLoader?.();
         const schema = loader?.constructor;
         if (typeof loader?.customStore !== 'function' || typeof schema?.calcModNameKey !== 'function') fail('当前 ModLoader 不支持真实模组存储事务');
-        const enabledKey = schema.modDataIndexDBZipList;
-        const disabledKey = schema.modDataIndexDBZipListHidden;
-        const prefix = schema.calcModNameKey('');
+        const storage = window.modHubStorage?.resolve?.(loader);
+        if (!storage) fail('ModLoader 存储结构未知，已停止还原写入');
+        const enabledKey = storage.enabledKey;
+        const disabledKey = storage.disabledKey;
+        const prefix = storage.prefix;
+        const extraKeys = storage.extraKeys;
         const reserved = [MODHUB_POINTS_KEY, MODHUB_JOURNAL_KEY, MODHUB_SUCCESS_KEY, MODHUB_STARTUP_KEY, MODHUB_CONFIG_PREFIX, MODHUB_BLOB_PREFIX];
         const overlaps = (left, right) => left.startsWith(right) || right.startsWith(left);
-        if (![enabledKey, disabledKey, prefix, schema.dbName, schema.storeName].every(value => typeof value === 'string' && value.length > 0)
+        if (![enabledKey, disabledKey, prefix, storage.dbName, storage.storeName].every(value => typeof value === 'string' && value.length > 0)
             || enabledKey === disabledKey || reserved.some(key => overlaps(prefix, key))
-            || [enabledKey, disabledKey].some(key => key.startsWith(prefix) || reserved.some(metadata => overlaps(key, metadata)))) fail('ModLoader 存储结构未知，已停止还原写入');
-        const env = { utils, modLoader, loader, enabledKey, disabledKey, prefix, dbName: schema.dbName, storeName: schema.storeName };
+            || [enabledKey, disabledKey, ...extraKeys].some(key => key.startsWith(prefix) || reserved.some(metadata => overlaps(key, metadata)))
+            || new Set([enabledKey, disabledKey, ...extraKeys]).size !== 2 + extraKeys.length) fail('ModLoader 存储结构未知，已停止还原写入');
+        const env = { utils, modLoader, loader, storage, enabledKey, disabledKey, prefix, extraKeys,
+            chunked: storage.chunked, listKeys: storage.listKeys,
+            dbName: storage.dbName, storeName: storage.storeName };
         guardModStore(env);
         return env;
     }
@@ -116,10 +138,10 @@
         if (new Set(names.map(name => name.toLowerCase())).size !== names.length) fail('模组启用与禁用列表重复，无法核对当前状态');
         const registered = new Set(names);
         for (const key of packageKeys) {
-            if (typeof key !== 'string' || !key.startsWith(env.prefix)) continue;
-            const name = key.slice(env.prefix.length);
-            if (!name || env.loader.constructor.calcModNameKey(name) !== key) fail('模组包体键格式未知');
-            if (!registered.has(name)) fail('模组启禁登记不完整，已停止写入。请先在原生模组管理器核对。');
+            const kind = env.storage.rowKind(key, registered);
+            if (!kind) continue;
+            if (!registered.has(kind.name)) fail('模组启禁登记不完整，已停止写入。请先在原生模组管理器核对。');
+            if (kind.kind === 'head' && env.storage.headKey(kind.name) !== key) fail('模组包体键格式未知');
         }
     }
 
@@ -146,25 +168,69 @@
     function entries(env, packageRows) {
         return transaction(env, 'readonly', (store, done) => {
             const rows = [];
-            const metadataKeys = new Set([env.enabledKey, env.disabledKey, MODHUB_POINTS_KEY, MODHUB_JOURNAL_KEY,
-                MODHUB_STARTUP_KEY, MODHUB_SUCCESS_KEY, configKey(env)]);
-            const request = typeof store.openKeyCursor === 'function' ? store.openKeyCursor() : store.openCursor();
-            request.onsuccess = () => {
-                const cursor = request.result;
-                if (cursor) {
-                    const row = [cursor.key, undefined];
-                    rows.push(row);
-                    // 纯配置收尾复用本操作的原包体，最终写事务仍逐字节核对真实仓库。
-                    if (packageRows?.has(cursor.key) && typeof cursor.key === 'string' && cursor.key.startsWith(env.prefix)) {
-                        row[1] = packageRows.get(cursor.key);
-                    } else if (metadataKeys.has(cursor.key) || typeof cursor.key === 'string' && cursor.key.startsWith(env.prefix)) {
-                        const value = store.get(cursor.key);
-                        value.onsuccess = () => { row[1] = value.result; };
-                    }
-                    cursor.continue();
-                }
-                else done(new Map(rows));
+            const values = new Map();
+            let scanning = false, pending = 0, finished = false;
+            const metadataKeys = [env.enabledKey, env.disabledKey, MODHUB_POINTS_KEY, MODHUB_JOURNAL_KEY,
+                MODHUB_STARTUP_KEY, MODHUB_SUCCESS_KEY, configKey(env), ...env.extraKeys];
+            const complete = () => {
+                if (finished || !scanning || pending) return;
+                finished = true;
+                done(new Map(rows.map(row => [row[0], values.has(row[0]) ? values.get(row[0]) : row[1]])));
             };
+            const readValue = key => {
+                pending++;
+                const request = store.get(key);
+                request.onsuccess = () => { values.set(key, request.result); pending--; complete(); };
+                request.onerror = () => done.fail(request.error || new Error('读取模组存储失败'));
+            };
+            const scan = () => {
+                let provided;
+                const registered = new Set();
+                try {
+                    provided = env.storage.providedNames(env.storage.listsFromRows(new Map(
+                        metadataKeys.map(key => [key, values.get(key)]))));
+                    parseNames(values.get(env.enabledKey)).forEach(name => registered.add(name));
+                    parseNames(values.get(env.disabledKey)).forEach(name => registered.add(name));
+                } catch (error) { done.fail(error); return; }
+                const request = typeof store.openKeyCursor === 'function' ? store.openKeyCursor() : store.openCursor();
+                request.onsuccess = () => {
+                    const cursor = request.result;
+                    if (cursor) {
+                        let row;
+                        try {
+                            row = [cursor.key, undefined];
+                            const kind = env.storage.rowKind(cursor.key, registered);
+                            if (kind) {
+                                // 整合包提供且未被覆盖锁定的包体属于运行环境，不进入快照；
+                                // ModHub 自身仍需保留，用于还原时确认恢复入口。
+                                if (provided.has(kind.name) && kind.name.toLowerCase() !== 'modhub') row.skip = true;
+                            }
+                        } catch (error) { done.fail(error); return; }
+                        if (row.skip) { cursor.continue(); return; }
+                        const key = cursor.key;
+                        rows.push(row);
+                        // 纯配置收尾复用本操作的原包体，最终写事务仍逐字节核对真实仓库。
+                        if (packageRows?.has(key) && typeof key === 'string' && key.startsWith(env.prefix)) {
+                            row[1] = packageRows.get(key);
+                        } else if (metadataKeys.includes(key) || typeof key === 'string' && key.startsWith(env.prefix)) {
+                            values.set(key, undefined);
+                            readValue(key);
+                        }
+                        cursor.continue();
+                    } else {
+                        scanning = true;
+                        complete();
+                    }
+                };
+                request.onerror = () => done.fail(request.error || new Error('读取模组存储失败'));
+            };
+            let left = metadataKeys.length;
+            for (const key of metadataKeys) {
+                const request = store.get(key);
+                request.onsuccess = () => { values.set(key, request.result); if (--left === 0) scan(); };
+                request.onerror = () => done.fail(request.error || new Error('读取模组存储失败'));
+            }
+            if (!left) scan();
         });
     }
 
@@ -305,18 +371,29 @@
         const enabled = parseNames(rows.get(env.enabledKey));
         const disabled = parseNames(rows.get(env.disabledKey));
         if (enabled.some(name => disabled.includes(name))) fail('模组启用与禁用列表重复，无法建立完整还原点');
+        const lists = env.storage.listsFromRows(rows);
+        const provided = env.storage.providedNames(lists);
         const packages = [];
         const blobs = new Map();
         let lastYield = Date.now();
-        for (const [key, value] of rows) {
-            if (typeof key !== 'string' || !key.startsWith(env.prefix)) continue;
-            const name = key.slice(env.prefix.length);
-            if (!name || env.loader.constructor.calcModNameKey(name) !== key) fail('模组包体键格式未知');
-            const known = packageMetadata?.get(name);
+        for (const key of rows.keys()) {
+            const kind = env.storage.rowKind(key);
+            if (!kind || kind.kind !== 'head') continue;
+            // 整合包提供的只读包体由游戏启动时同步，不属于用户可恢复的旁加载包；
+            // 恢复工具自身仍按普通包体归档，确保还原入口始终可用。
+            if (provided.has(kind.name) && kind.name.toLowerCase() !== 'modhub') continue;
+            const known = packageMetadata?.get(kind.name);
             if (known) packages.push(known);
             else {
-                const blob = await digest(value);
-                packages.push({ name, hash: blob.hash, size: blob.size });
+                const head = rows.get(env.storage.headKey(kind.name));
+                if (head === undefined) fail(`模组包体缺失：${kind.name}`);
+                // 旧结构保持逐块 Base64 解码，避免一次性展开大包体。
+                const data = env.chunked && env.storage.isPartsRecord(head) ? env.storage.packageBytes(rows, kind.name) : head;
+                const blob = await digest(data);
+                const metadata = env.chunked ? rows.get(env.storage.metadataKey(kind.name)) : undefined;
+                if (metadata && metadata.byteLength !== blob.size) fail(`模组包体长度记录不一致：${kind.name}`);
+                const bundledHash = metadata && typeof metadata.bundledHash === 'string' && metadata.bundledHash ? metadata.bundledHash : '';
+                packages.push({ name: kind.name, hash: blob.hash, size: blob.size, ...(bundledHash ? { bundledHash } : {}) });
                 blobs.set(blob.hash, blob.data);
                 if (Date.now() - lastYield >= 12) {
                     if (typeof window.scheduler?.yield === 'function') await window.scheduler.yield();
@@ -329,7 +406,8 @@
         // 启禁记录可能残留已缺失的包名；分别保存原始列表与真实仓库包体，不虚构安装包。
         const beauty = await beautyValue(beautyDescriptor(env));
         validateBeauty(beauty);
-        return { state: { schema: { dbName: env.dbName, storeName: env.storeName, enabledKey: env.enabledKey, disabledKey: env.disabledKey, prefix: env.prefix }, enabled, disabled, packages, beauty, settings: readSettings() }, blobs, rows };
+        return { state: { schema: { dbName: env.dbName, storeName: env.storeName, enabledKey: env.enabledKey, disabledKey: env.disabledKey, prefix: env.prefix },
+            enabled, disabled, packages, ...(env.chunked ? { lists } : {}), beauty, settings: readSettings() }, blobs, rows };
     }
 
     function configKey(env = environment()) {
@@ -802,7 +880,17 @@
         if (!same(state?.schema, { dbName: env.dbName, storeName: env.storeName, enabledKey: env.enabledKey, disabledKey: env.disabledKey, prefix: env.prefix })) fail('还原点来自不同存储位置，未写入数据');
         if (!validNames(state.enabled) || !validNames(state.disabled) || state.enabled.some(name => state.disabled.includes(name)) || !Array.isArray(state.packages)) fail('还原点模组列表损坏');
         const names = state.packages.map(item => item.name);
-        if (!validNames(names) || state.packages.some(item => !/^[a-f0-9]{64}$/.test(item.hash) || !Number.isSafeInteger(item.size) || item.size < 0)) fail('还原点包体清单损坏');
+        if (!validNames(names) || state.packages.some(item => !/^[a-f0-9]{64}$/.test(item.hash) || !Number.isSafeInteger(item.size) || item.size < 0
+            || item.bundledHash !== undefined && (typeof item.bundledHash !== 'string' || !item.bundledHash))) fail('还原点包体清单损坏');
+        if (state.lists !== undefined) {
+            if (!state.lists || typeof state.lists !== 'object' || Array.isArray(state.lists)
+                || !same(Object.keys(state.lists).sort(), ['bundledHash', 'pinned', 'readonly'])) fail('还原点内置模组清单损坏');
+            try {
+                env.storage.normalizeList(state.lists.readonly, '还原点内置模组只读清单');
+                env.storage.normalizeList(state.lists.pinned, '还原点内置模组覆盖清单');
+                env.storage.normalizeRecord(state.lists.bundledHash, '还原点内置模组哈希清单');
+            } catch (_) { fail('还原点内置模组清单损坏'); }
+        }
         validateBeauty(state.beauty);
         if (!same(beautyDescriptor(env), { dbName: state.beauty.dbName, storeName: state.beauty.storeName, key: state.beauty.key })) fail('美化存储位置已改变，未写入数据');
         if (!state.settings || !same(Object.keys(state.settings).sort(), [...MODHUB_SETTINGS].sort()) || MODHUB_SETTINGS.some(key => state.settings[key] !== null && typeof state.settings[key] !== 'string')) fail('还原点设置格式未知');
@@ -853,7 +941,7 @@
     }
 
     /** 限定安装只增改本次包体，并与两份启禁列表在真实仓库中一起提交。 */
-    async function commitPackageChanges({ context, packages, guardedPackages = [], profiles, expectedEnabled, expectedDisabled, enabled, disabled } = {}) {
+    async function commitPackageChanges({ context, packages, guardedPackages = [], profiles, expectedEnabled, expectedDisabled, enabled, disabled, onWritten } = {}) {
         if (!contexts.has(context) || owner !== context || !context.prepared || context.finished || context.cancelled || restoring) {
             throw busy('安装保护及操作锁尚未就绪，已停止写入');
         }
@@ -900,51 +988,101 @@
         if (nextNames.some(name => !previousKeys.has(name.toLowerCase()) && !changedKeys.has(name.toLowerCase()))) fail('目标列表包含未提供安装包的新模组');
         if (!same(recoveryOrder(nextEnabled, targetProfiles), nextEnabled)) fail('目标列表不符合恢复工具及必要前置的加载顺序');
         const env = environment();
-        const packageKeys = changes.map(item => env.loader.constructor.calcModNameKey(item.name));
-        const guardKeys = guards.map(item => env.loader.constructor.calcModNameKey(item.name));
         const checkedNames = [...new Set([...changes, ...guards].map(item => item.name))];
-        const checkedKeys = checkedNames.map(name => env.loader.constructor.calcModNameKey(name));
+        const checkedKeys = checkedNames.map(name => env.storage.headKey(name));
         if (checkedKeys.some(key => typeof key !== 'string' || !key.startsWith(env.prefix))
-            || new Set([env.enabledKey, env.disabledKey, ...checkedKeys]).size !== checkedKeys.length + 2) fail('安装包存储键冲突，已停止写入');
+            || new Set([env.enabledKey, env.disabledKey, ...env.extraKeys, ...checkedKeys]).size !== checkedKeys.length + 2 + env.extraKeys.length) fail('安装包存储键冲突，已停止写入');
+        const changeBytes = new Map();
+        for (const item of changes) changeBytes.set(item.name, await bytes(item.data));
+        let pinnedAfterWrite = null;
         const transact = write => transaction(env, write ? 'readwrite' : 'readonly', (store, done) => {
             const rows = new Map();
-            const keys = [env.enabledKey, env.disabledKey, ...checkedKeys];
             const storedPackages = new Set();
-            let loaded = 0, scanned = false;
+            const listKeys = [env.enabledKey, env.disabledKey, ...env.extraKeys];
+            let pending = 0, scanned = false, processing = false;
+            const tick = () => { if (!processing && scanned && pending === 0) { processing = true; complete(); } };
+            const read = key => {
+                pending++;
+                const request = store.get(key);
+                request.onsuccess = () => { rows.set(key, request.result); pending--; tick(); };
+                request.onerror = () => done.fail(request.error || new Error('读取安装目标存储失败'));
+            };
+            const assemble = name => {
+                const head = rows.get(env.storage.headKey(name));
+                if (head === undefined || !env.chunked || !env.storage.isPartsRecord(head)) return head;
+                const [partSize, partCount, byteLength, revision] = head;
+                const data = new Uint8Array(byteLength);
+                for (let index = 0; index < partCount; index++) {
+                    const part = rows.get(env.storage.partKey(name, revision, index));
+                    if (!(part instanceof Uint8Array) || part.byteLength !== Math.min(partSize, byteLength - index * partSize)) return null;
+                    data.set(part, index * partSize);
+                }
+                return data;
+            };
             const complete = () => {
                 try {
-                    if (loaded !== keys.length || !scanned) return;
                     if (!same(parseNames(rows.get(env.enabledKey)), write ? beforeEnabled : nextEnabled)
                         || !same(parseNames(rows.get(env.disabledKey)), write ? beforeDisabled : nextDisabled)) {
                         fail(write ? '安装前启禁配置已被其他操作更改，已停止覆盖' : '安装提交后的启禁配置回读不一致');
                     }
-                    changes.forEach((item, index) => {
-                        const actual = rows.get(packageKeys[index]), expected = write ? item.expectedData : item.data;
-                        if (expected === undefined ? actual !== undefined : actual === undefined || !equalPackage(actual, expected)) {
+                    changes.forEach(item => {
+                        const actual = assemble(item.name), expected = write ? item.expectedData : changeBytes.get(item.name);
+                        if (expected === undefined ? actual !== undefined : actual === undefined || actual === null || !env.storage.equalRow(actual, expected)) {
                             fail(write ? `模组【${item.name}】包体已被其他操作更改，已停止覆盖` : `模组【${item.name}】安装包提交后回读不一致`);
                         }
                     });
-                    guards.forEach((item, index) => {
+                    guards.forEach(item => {
                         if (!write && changedKeys.has(item.name.toLowerCase())) return;
-                        const actual = rows.get(guardKeys[index]);
-                        if (actual === undefined || !equalPackage(actual, item.expectedData)) {
+                        const actual = assemble(item.name);
+                        if (actual === undefined || actual === null || !env.storage.equalRow(actual, item.expectedData)) {
                             fail(write ? `保留模组【${item.name}】包体已被其他操作更改，已停止切换` : `保留模组【${item.name}】提交后包体回读不一致`);
                         }
                     });
                     validateOperationSource(env, rows, storedPackages);
                     if (write) {
                         if (owner !== context || context.finished || context.cancelled || restoring) throw busy('安装已取消或操作锁已改变，未写入数据');
-                        changes.forEach((item, index) => store.put(item.data, packageKeys[index]));
+                        changes.forEach(item => {
+                            if (!env.chunked) { store.put(item.data, env.storage.headKey(item.name)); return; }
+                            const metadata = env.chunked ? rows.get(env.storage.metadataKey(item.name)) : undefined;
+                            for (const key of env.storage.oldKeys(item.name, rows.get(env.storage.headKey(item.name)), metadata)) store.delete(key);
+                            const built = env.storage.buildRows(item.name, changeBytes.get(item.name));
+                            built.values.forEach(([key, value]) => store.put(value, key));
+                        });
                         store.put(JSON.stringify(nextEnabled), env.enabledKey);
                         store.put(JSON.stringify(nextDisabled), env.disabledKey);
+                        if (env.chunked) {
+                            const readonly = env.storage.normalizeList(rows.get(env.listKeys.readonly), '内置模组只读清单');
+                            const pinned = env.storage.normalizeList(rows.get(env.listKeys.pinned), '内置模组覆盖锁定清单');
+                            const bundledHash = env.storage.normalizeRecord(rows.get(env.listKeys.bundledHash), '内置模组哈希清单');
+                            const additions = changes.map(item => item.name)
+                                .filter(name => readonly.includes(name) || bundledHash[name] && !pinned.includes(name));
+                            pinnedAfterWrite = [...new Set([...pinned, ...additions])];
+                            if (pinnedAfterWrite.length !== pinned.length) store.put(JSON.stringify(pinnedAfterWrite), env.listKeys.pinned);
+                        }
+                    }
+                    if (!write && env.chunked && pinnedAfterWrite !== null) {
+                        if (!same(parseNames(rows.get(env.listKeys.pinned)), pinnedAfterWrite)) fail('安装提交后的内置模组覆盖锁定清单回读不一致');
                     }
                     done(true);
                 } catch (error) { done.fail(error); }
             };
-            for (const key of keys) {
-                const request = store.get(key);
+            for (const key of listKeys) read(key);
+            for (const name of checkedNames) {
+                pending++;
+                let finished = false;
+                const finish = () => { if (finished) return; finished = true; pending--; tick(); };
+                const request = store.get(env.storage.headKey(name));
+                request.onerror = () => done.fail(request.error || new Error('读取安装目标包体失败'));
                 request.onsuccess = () => {
-                    rows.set(key, request.result); loaded++; complete();
+                    const head = request.result;
+                    rows.set(env.storage.headKey(name), head);
+                    if (env.chunked) {
+                        read(env.storage.metadataKey(name));
+                        if (env.storage.isPartsRecord(head)) {
+                            for (let index = 0; index < head[1]; index++) read(env.storage.partKey(name, head[3], index));
+                        }
+                    }
+                    finish();
                 };
             }
             const cursor = typeof store.openKeyCursor === 'function' ? store.openKeyCursor() : store.openCursor();
@@ -953,10 +1091,19 @@
                     const key = cursor.result.key;
                     if (typeof key === 'string' && key.startsWith(env.prefix)) storedPackages.add(key);
                     cursor.result.continue();
-                } else { scanned = true; complete(); }
+                } else { scanned = true; tick(); }
             };
         });
         await transact(true);
+        // 写入已提交后、回读核验前通知调用方刷新缓存；失败时保留真实提交事实。
+        if (typeof onWritten === 'function') {
+            try { await onWritten(); }
+            catch (cause) {
+                cause.committed = true;
+                cause.code = cause.code || 'PACKAGE_COMMIT_CALLBACK_FAILED';
+                throw cause;
+            }
+        }
         try { await transact(false); }
         catch (cause) {
             const error = new Error(`安装已经提交，但回读核验未完成：${cause.message}。请刷新列表核实配置；需要撤销时使用操作前还原点。`);
@@ -969,9 +1116,15 @@
 
     function guardedValues(env, expected, values, deletes = []) {
         return transaction(env, values.length || deletes.length ? 'readwrite' : 'readonly', (store, done) => {
-            const packageKeys = new Set([...expected.keys()].filter(key => typeof key === 'string' && key.startsWith(env.prefix)));
+            let provided;
+            try { provided = env.storage.providedNames(env.storage.listsFromRows(expected)); }
+            catch (error) { done.fail(error); return; }
+            const packageKeys = new Set([...expected.keys()].filter(key => {
+                const kind = env.storage.rowKind(key);
+                return kind && !(provided.has(kind.name) && kind.name.toLowerCase() !== 'modhub');
+            }));
             const seen = new Set();
-            const checkedKeys = [env.enabledKey, env.disabledKey, MODHUB_POINTS_KEY, MODHUB_JOURNAL_KEY, MODHUB_STARTUP_KEY, configKey(env)];
+            const checkedKeys = [env.enabledKey, env.disabledKey, MODHUB_POINTS_KEY, MODHUB_JOURNAL_KEY, MODHUB_STARTUP_KEY, configKey(env), ...env.extraKeys];
             if (values.some(([key]) => key === MODHUB_SUCCESS_KEY) || deletes.includes(MODHUB_SUCCESS_KEY)) checkedKeys.push(MODHUB_SUCCESS_KEY);
             for (const key of checkedKeys) {
                 const request = store.get(key);
@@ -984,13 +1137,16 @@
                 try {
                     const cursor = request.result;
                     if (cursor) {
-                        if (typeof cursor.key === 'string' && cursor.key.startsWith(env.prefix)) {
+                        const kind = env.storage.rowKind(cursor.key);
+                        if (kind) {
+                            // 整合包提供的环境包体不参与用户快照，也不阻塞本次写入。
+                            if (provided.has(kind.name) && kind.name.toLowerCase() !== 'modhub') { cursor.continue(); return; }
                             if (!packageKeys.has(cursor.key)) throw busy('建立还原点前出现其他页面安装的模组，已停止操作');
                             seen.add(cursor.key);
                             const key = cursor.key;
                             const value = store.get(key);
                             value.onsuccess = () => {
-                                try { if (!equalPackage(value.result, expected.get(key))) throw busy('建立还原点前包体被其他页面修改，已停止操作'); }
+                                try { if (!env.storage.equalRow(value.result, expected.get(key))) throw busy('建立还原点前包体被其他页面修改，已停止操作'); }
                                 catch (error) { done.fail(error); }
                             };
                         }
@@ -1007,32 +1163,79 @@
 
     function guardedModWrite(env, expected, journal, blobs) {
         return transaction(env, 'readwrite', (store, done) => {
-            const names = new Set([...expected.keys()].filter(key => typeof key === 'string' && key.startsWith(env.prefix)));
+            let provided;
+            try { provided = env.storage.providedNames(env.storage.listsFromRows(expected)); }
+            catch (error) { done.fail(error); return; }
+            const targetNames = new Map(journal.target.packages.map(item => [item.name, item]));
+            const sourceNames = new Map((journal.source?.packages || []).map(item => [item.name, item]));
+            const expectedKeys = new Set([...expected.keys()].filter(key => {
+                const kind = env.storage.rowKind(key);
+                return kind && !(provided.has(kind.name) && kind.name.toLowerCase() !== 'modhub');
+            }));
             const seen = new Set();
             const listsSeen = new Set();
+            // 恢复目标中的覆盖包可能替换当前只读包，先记录其旧分块头以便清理。
+            const providedHeads = new Map();
             const request = store.openCursor();
             request.onsuccess = () => {
                 try {
                     const cursor = request.result;
                     if (cursor) {
                         const key = cursor.key;
-                        if (typeof key === 'string' && key.startsWith(env.prefix)) {
-                            if (!names.has(key) || !equalPackage(cursor.value, expected.get(key))) fail('恢复提交前模组包体被外部修改，已停止覆盖');
-                            seen.add(key);
+                        const kind = env.storage.rowKind(key);
+                        if (kind) {
+                            if (provided.has(kind.name) && kind.name.toLowerCase() !== 'modhub') {
+                                if (targetNames.has(kind.name) && (kind.kind === 'head' || kind.kind === 'metadata')) {
+                                    const current = providedHeads.get(kind.name) || {};
+                                    current[kind.kind] = cursor.value;
+                                    providedHeads.set(kind.name, current);
+                                }
+                            } else {
+                                if (!expectedKeys.has(key) || !env.storage.equalRow(cursor.value, expected.get(key))) fail('恢复提交前模组包体被外部修改，已停止覆盖');
+                                seen.add(key);
+                            }
                         } else if (key === env.enabledKey || key === env.disabledKey) {
                             if (!same(parseNames(cursor.value), parseNames(expected.get(key)))) fail('恢复提交前模组列表被外部修改，已停止覆盖');
+                            listsSeen.add(key);
+                        } else if (env.extraKeys.includes(key)) {
+                            if (!same(cursor.value, expected.get(key))) fail('恢复提交前内置模组清单被外部修改，已停止覆盖');
                             listsSeen.add(key);
                         }
                         cursor.continue();
                         return;
                     }
-                    if (seen.size !== names.size) fail('恢复提交前模组包体被外部删除，已停止覆盖');
+                    if (seen.size !== expectedKeys.size) fail('恢复提交前模组包体被外部删除，已停止覆盖');
                     if ([env.enabledKey, env.disabledKey].some(key => expected.has(key) && !listsSeen.has(key))) fail('恢复提交前模组列表被外部删除，已停止覆盖');
-                    journal.target.packages.forEach(item => store.put(blobs.get(MODHUB_BLOB_PREFIX + item.hash), env.loader.constructor.calcModNameKey(item.name)));
-                    const wanted = new Set(journal.target.packages.map(item => env.loader.constructor.calcModNameKey(item.name)));
-                    for (const key of names) if (!wanted.has(key)) store.delete(key);
+                    const heads = new Map();
+                    for (const key of expected.keys()) {
+                        const kind = env.storage.rowKind(key);
+                        if (!kind) continue;
+                        if (kind.kind === 'head') heads.set(kind.name, { head: expected.get(key), metadata: env.chunked ? expected.get(env.storage.metadataKey(kind.name)) : undefined });
+                    }
+                    for (const [name, current] of heads) {
+                        if (targetNames.has(name) || provided.has(name) && name.toLowerCase() !== 'modhub') continue;
+                        for (const key of env.storage.oldKeys(name, current.head, current.metadata)) store.delete(key);
+                    }
+                    for (const item of journal.target.packages) {
+                        const source = sourceNames.get(item.name);
+                        if (source && source.hash === item.hash && heads.has(item.name)) continue;
+                        const data = blobs.get(MODHUB_BLOB_PREFIX + item.hash);
+                        if (!data) fail(`还原包体缺失：${item.name}`);
+                        const current = heads.get(item.name) || providedHeads.get(item.name) || {};
+                        env.storage.writePackage(store, item.name, data, {
+                            head: current.head,
+                            metadata: current.metadata,
+                            bundledHash: item.bundledHash,
+                        });
+                    }
                     store.put(JSON.stringify(journal.target.enabled), env.enabledKey);
                     store.put(JSON.stringify(journal.target.disabled), env.disabledKey);
+                    if (journal.target.lists && env.chunked) {
+                        const lists = journal.target.lists;
+                        store.put(JSON.stringify(lists.readonly), env.listKeys.readonly);
+                        store.put(JSON.stringify(lists.pinned), env.listKeys.pinned);
+                        store.put(JSON.stringify(lists.bundledHash), env.listKeys.bundledHash);
+                    }
                     store.put({ ...journal, phase: 'mod-written' }, MODHUB_JOURNAL_KEY);
                 } catch (error) { done.fail(error); }
             };
@@ -1121,12 +1324,26 @@
             }
             profiles.push({ name: item.name, bootJson: boot });
         }
+        // 整合包内置包体不在还原点归档中，但恢复工具的前置可能指向它们；
+        // 以当前运行档案补齐名称与依赖声明，保证加载顺序核验完整。
+        if (target.lists) {
+            const provided = env.storage.providedNames(target.lists);
+            for (const name of [...(target.enabled || []), ...(target.disabled || [])]) {
+                if (!provided.has(name) || profiles.some(item => item.name === name)) continue;
+                const boot = window.modHubGetModInfo?.(name)?.bootJson
+                    || window._modHubDisabledModInfo?.get?.(name.toLowerCase())?.bootJson
+                    || getManagedEmbeddedModBoot(name) || { name };
+                profiles.push({ name, bootJson: boot });
+            }
+        }
         return profiles;
     }
 
     async function buildTarget(env, current, point) {
         const target = JSON.parse(JSON.stringify(point.state));
         checkTarget(env, target);
+        // 旧版本还原点没有内置清单；保留当前环境分类，避免还原后被误判为状态不一致。
+        if (!target.lists && env.chunked) target.lists = env.storage.listsFromRows(current.rows);
         const source = sourceMetadata(env);
         const prior = point.source;
         const builtinKnown = metadata => metadata?.builtinKnown !== false && Array.isArray(metadata?.builtinMods) && (metadata.builtinKnown === true || metadata.builtinMods.length > 0);
@@ -1156,7 +1373,9 @@
             target.disabled = target.disabled.filter(name => name.toLowerCase() !== 'modhub');
         }
         const names = new Set(target.packages.map(item => item.name));
-        const missing = [...target.enabled, ...target.disabled].filter(name => !names.has(name) && !getManagedEmbeddedModBoot(name));
+        const targetLists = target.lists || (env.chunked ? env.storage.listsFromRows(current.rows) : null);
+        const provided = targetLists ? env.storage.providedNames(targetLists) : new Set();
+        const missing = [...target.enabled, ...target.disabled].filter(name => !names.has(name) && !getManagedEmbeddedModBoot(name) && !provided.has(name));
         if (missing.length) riskMessages.push(`以下模组只有启禁记录，没有备份包体：${missing.join('、')}。将还原这些记录的原始状态，无法恢复缺失的安装包；需要时请重新导入。`);
         // 当前工具由本次快照与真实包档案核验，旧点的工具归档不参与最终恢复。
         const archived = { ...target, packages: target.packages.filter(item => item.name !== self?.name) };
@@ -1211,6 +1430,7 @@
         checkTarget(env, journal.target);
         checkTarget(env, journal.source);
         const baseline = await snapshot(env);
+        if (!journal.target.lists && env.chunked) journal.target.lists = env.storage.listsFromRows(baseline.rows);
         checkReplaySource(journal, baseline.state);
         const rows = baseline.rows;
         await loadBlobs(env, journal.target, rows);

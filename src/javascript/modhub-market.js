@@ -6178,10 +6178,11 @@
         const active = () => revision === localProfileRevision && (!current || current());
         const utils = window.modHubGetGui?.()?.gModUtils;
         const loader = utils?.getModLoader?.()?.getIndexDBLoader?.();
+        const storage = window.modHubStorage?.resolve?.(loader);
         const keyval = utils?.getIdbKeyValRef?.();
         const controller = window.modHubGetController?.();
-        if (!loader?.customStore || typeof loader.constructor?.calcModNameKey !== 'function'
-            || typeof keyval?.get !== 'function' || typeof controller?.checkModZipFileIndexDB !== 'function') return false;
+        if (!loader?.customStore || typeof controller?.checkModZipFileIndexDB !== 'function'
+            || (!storage && (typeof loader.constructor?.calcModNameKey !== 'function' || typeof keyval?.get !== 'function'))) return false;
         const registered = [...(window._modHubModState?.sideEnabled || []), ...(window._modHubModState?.sideDisabled || [])];
         const requested = names || registered;
         let complete = true;
@@ -6198,7 +6199,10 @@
             verifiedPackageNames.delete(key);
             try {
                 const storedName = registered.find(item => String(item).trim().toLowerCase() === key);
-                const data = await keyval.get(loader.constructor.calcModNameKey(storedName), loader.customStore);
+                const data = storage?.chunked ? await window.modHubStorage.readPackage(storedName, storage)
+                    : typeof keyval?.get === 'function'
+                        ? await keyval.get(loader.constructor.calcModNameKey(storedName), loader.customStore)
+                        : await window.modHubStorage.readPackage(storedName, storage);
                 if (!active()) { complete = false; break; }
                 if (!data) continue;
                 const bootJson = await controller.checkModZipFileIndexDB(data);
