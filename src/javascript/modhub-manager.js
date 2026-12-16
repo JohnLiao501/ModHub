@@ -2332,12 +2332,18 @@ function modHubManagerMatchesSearch(item, query) {
         window.modHubFindKnownAlias(item.name, false)].filter(value => typeof value === 'string') }, query) >= 0;
 }
 
+function modHubVisibleSideMods(query = modHubManagerSearchQuery()) {
+    const mods = window._modHubModState?.sideMods || [];
+    return mods.filter(item => modHubManagerMatchesSearch(item, query));
+}
+
 function modHubApplyManagerSearch() {
     const container = document.getElementById('modHubModManageContainer');
     if (!container) return;
     const mods = window._modHubModState?.sideMods || [];
     const query = modHubManagerSearchQuery(), active = !!query?.tokens.length;
-    const visible = new Set(mods.filter(item => modHubManagerMatchesSearch(item, query)).map(item => item.name));
+    const visibleMods = modHubVisibleSideMods(query);
+    const visible = new Set(visibleMods.map(item => item.name));
     const fixedNames = new Set([...window.modHubProtectedRecoveryNames(), ...mods.filter(item => item.embedded).map(item => item.name)]
         .map(name => name.toLowerCase()));
     container.querySelectorAll('li[data-mod-name][data-drag-type="side"]').forEach(row => {
@@ -2358,7 +2364,7 @@ function modHubApplyManagerSearch() {
     if (hint) hint.hidden = !active;
     const sort = document.getElementById('modHubSmartSortAllBtn');
     if (sort) sort.disabled = active || !!(window._modHubManagerBusy || window._modHubModLoading || window._modHubManagerInit);
-    window.modHubUpdateBatchToolbar();
+    window.modHubUpdateBatchToolbar(visibleMods);
 }
 
 window.modHubSetManagerSearch = function(query) {
@@ -3989,12 +3995,12 @@ window.modHubToggleSelectMod = function(modName, checked) {
     window.modHubUpdateBatchToolbar();
 };
 
-window.modHubUpdateBatchToolbar = function() {
+window.modHubUpdateBatchToolbar = function(visibleMods) {
     const selectedCount = window._modHubSelectedMods ? window._modHubSelectedMods.size : 0;
     const countEl = document.getElementById('modHubBatchCount');
     if (countEl) countEl.textContent = String(selectedCount);
-    const query = modHubManagerSearchQuery();
-    const visible = (window._modHubModState?.sideMods || []).filter(item => modHubManagerMatchesSearch(item, query));
+    // 只复用本次操作的筛选结果，单独刷新时仍按当前列表和搜索词计算。
+    const visible = Array.isArray(visibleMods) ? visibleMods : modHubVisibleSideMods();
     const visibleNames = new Set(visible.map(item => item.name));
     const hiddenCount = [...(window._modHubSelectedMods || [])].filter(name => !visibleNames.has(name)).length;
     const hidden = document.getElementById('modHubBatchHiddenCount');
@@ -4028,21 +4034,19 @@ window.modHubUpdateBatchToolbar = function() {
 
 window.modHubBatchSelectAll = function() {
     const recoveryNames = new Set(window.modHubProtectedRecoveryNames().map(name => name.toLowerCase()));
-    const query = modHubManagerSearchQuery();
-    const sideMods = (window._modHubModState?.sideMods || []).filter(item => modHubManagerMatchesSearch(item, query));
+    const sideMods = modHubVisibleSideMods();
     if (!window._modHubSelectedMods) window._modHubSelectedMods = new Set();
     for (const item of sideMods) {
         if (!recoveryNames.has(item.name.toLowerCase())) {
             window._modHubSelectedMods.add(item.name);
         }
     }
-    window.modHubUpdateBatchToolbar();
+    window.modHubUpdateBatchToolbar(sideMods);
 };
 
 window.modHubBatchInvertSelect = function() {
     const recoveryNames = new Set(window.modHubProtectedRecoveryNames().map(name => name.toLowerCase()));
-    const query = modHubManagerSearchQuery();
-    const sideMods = (window._modHubModState?.sideMods || []).filter(item => modHubManagerMatchesSearch(item, query));
+    const sideMods = modHubVisibleSideMods();
     if (!window._modHubSelectedMods) window._modHubSelectedMods = new Set();
     for (const item of sideMods) {
         if (recoveryNames.has(item.name.toLowerCase())) continue;
@@ -4052,7 +4056,7 @@ window.modHubBatchInvertSelect = function() {
             window._modHubSelectedMods.add(item.name);
         }
     }
-    window.modHubUpdateBatchToolbar();
+    window.modHubUpdateBatchToolbar(sideMods);
 };
 
 window.modHubBatchEnable = async function() {
